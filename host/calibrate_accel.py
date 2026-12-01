@@ -1,8 +1,8 @@
 """Accelerometer 6-position calibration, live and guided.
 
-    python calibrate_accel.py                 # writes 6pos.calib.json
+    python calibrate_accel.py                 # writes calibration/6pos.calib.json
     python calibrate_accel.py -o other.json   # 'r' = start over, 'q' = quit
-    python calibrate_accel.py --upload 6pos.calib.json   # only send a saved calibration to the MCU
+    python calibrate_accel.py --upload calibration/6pos.calib.json   # only send a saved one to the MCU
 
 The result is written to the file and sent to the MCU, which keeps it in its EEPROM and reports
 it in every packet (accel_cal_*), so the file is only a readable copy.
@@ -37,7 +37,7 @@ import serial
 
 from lib import navlink
 
-DEFAULT_OUT = pathlib.Path(__file__).resolve().parent / "6pos.calib.json"
+DEFAULT_OUT = pathlib.Path(__file__).resolve().parent / "calibration" / "6pos.calib.json"
 
 HOLD_S = 4.0             # still data needed per side
 WINDOW_S = 0.5           # stillness is judged over this much data
@@ -231,6 +231,7 @@ def write_calibration(path, r, accel_lsb_per_g):
     text = json.dumps(doc, indent=2, ensure_ascii=False)
     # innermost lists (vectors, matrix rows) on one line instead of one number per line
     text = re.sub(r"\[[^\[\]{}\"]*\]", lambda m: json.dumps(json.loads(m.group(0))), text)
+    path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(text + "\n")
     return doc
 

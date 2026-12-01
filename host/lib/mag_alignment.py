@@ -1,42 +1,42 @@
-"""Rotation from the magnetometer's axes into the device's (the IMU's, turned to face front; see stream), found from motion on the host.
+"""Rotation from the magnetometer's axes into the device's (see stream), found from motion at
+every start: the magnetometer sits on its own board, at some angle to the IMU (maybe even with
+its axes mirrored), and the setup changes between runs.
 
-The magnetometer sits on its own board, mounted at some angle to the IMU (maybe even with its
-axes mirrored), and the setup changes between runs, so this is fitted at every start: no
-storing on the MCU. The last run's result is kept in a local file and used right away once the
-motion so far agrees with it.
-
-Model: the orientation filter (gyro + accelerometer, no magnetometer) gives R_k, IMU -> world, at
-every magnetometer sample m_k. The earth's field is one constant vector b in the world:
+Model: the orientation filter (gyro + accelerometer, the magnetometer not used yet) gives R_k,
+device -> world, at every magnetometer sample m_k. The earth's field is one constant vector b in
+the world:
     R_k @ A @ (m_k - c) = b
 A = the rotation wanted, c = what is left of the hard-iron offset after the MCU's calibration
 (a µT or two off already costs degrees). Fit: alternate (b, c) = linear least squares and
 A = best rotation (Procrustes, SVD). Coarse search first from all 48 axis-aligned orientations
 (24 rotations, 24 mirrored) without c, then the best one refined with c.
-Needs the field seen from different directions: turning about two axes (pan and tilt) is enough.
 The model can't tell A from -A (and b from -b): physics does, the field points down here (+70 deg
 inclination), so b must point against world up.
+
+Needs turning about two axes (pan and tilt): turned about one axis only, A can't be told from A
+turned about that same axis. Progress measures exactly that (how far every device axis has
+moved); target() plans where to turn next for the fastest progress.
 """
 
 import collections
-import datetime
 import itertools
-import json
-import pathlib
 
 import numpy as np
 
-from lib.rotations import angle_between
-
-DEFAULT_FILE = pathlib.Path(__file__).resolve().parent.parent / "mag_alignment.json"
-
-WINDOW_S = 40.0          # fit over this much data
-FIT_POINTS = 400         # fit on at most this many samples (evenly picked)
-MIN_SAMPLES = 150        # 3 s of magnetometer data
-SPREAD_NEEDED = 0.02     # 2nd eigenvalue of the field directions' covariance (~ +-14 deg spread)
-MAX_RMS_DEG = 6.0        # a fit must explain the data this well
-SAME_DEG = 2.0           # a new fit within this of the stored one confirms it
-CHECK_PROGRESS = 0.5     # confirming a stored rotation needs only this much of a full fit's data
-OFFSET_RIDGE = 0.02      # keeps c near 0 unless the data clearly wants it
+WINDOW_S = 40.0            # fit over this much data
+FIT_POINTS = 400           # fit on at most this many samples (evenly picked)
+MIN_SAMPLES = 150          # 3 s of magnetometer data
+AXIS_SPREAD_NEEDED = 0.03  # spread (variance, rad^2) every device axis needs: ~10 deg rms
+MAX_RMS_DEG = 6.0          # a fit must explain the data this well
+OFFSET_RIDGE = 0.001       # keeps c near 0 only where the motion says nothing about it
+HINT_PITCH = np.radians(35)      # targets within +- this pitch: further is awkward with a tripod
+HINT_PAN_PITCH = np.radians(20)  # pans over HINT_PAN_TILTED only to targets this close to level
+HINT_PAN_TILTED = np.radians(30)
+HINT_MIN_MOVE = np.radians(15)   # no target closer than this
+HINT_SPEED = np.radians(30)      # assumed turning speed, rad/s
+HINT_REACHED = np.radians(6)     # this close to the target: plan the next one
+HINT_TIMEOUT_S = 8.0             # not reached by then: plan again from where it is
+MAG_RATE_HZ = 50
 E_Z = np.array([0.0, 0.0, 1.0])
 
 AXIS_ORIENTATIONS = [
@@ -86,7 +86,7 @@ def _refine(rs, ms, A, iterations, with_offset):
 
 
 def fit(rs, ms):
-    """rs: (N, 3, 3) IMU -> world rotations, ms: (N, 3) fields. Returns (A, c, rms_deg)."""
+    """rs: (N, 3, 3) device -> world rotations, ms: (N, 3) fields. Returns (A, c, rms_deg)."""
     coarse = min((_refine(rs, ms, a0, 6, False) for a0 in AXIS_ORIENTATIONS), key=lambda r: r[3])
     A, c, b, rms = _refine(rs, ms, coarse[0], 30, True)
     if b @ E_Z > 0:
@@ -94,74 +94,104 @@ def fit(rs, ms):
     return A, c, rms
 
 
-
 class Collector:
     """Gathers (orientation, field) pairs while the device moves; fits when there is enough."""
 
     def __init__(self):
-        self.reset()
-
-    def reset(self):
         self.samples = collections.deque()  # (t, R, m)
         self.last_rms = None                # of the last attempt, to show why it didn't take
+        self.goal = None                    # (yaw, pitch, time planned) of the current target
 
     def mag(self, t, field, R):
-        """field: hard-iron corrected, magnetometer axes. R: IMU -> world from the filter."""
+        """field: hard-iron corrected, magnetometer axes. R: device -> world from the filter."""
         self.samples.append((t, R, field))
         while t - self.samples[0][0] > WINDOW_S:
             self.samples.popleft()
-
-    @property
-    def progress(self):
-        """0..1: how far the collected field directions are from enough."""
-        if len(self.samples) < 10:
-            return 0.0
-        m = np.array([s[2] for s in self.samples])
-        u = m / np.linalg.norm(m, axis=1, keepdims=True)
-        spread = np.sort(np.linalg.eigvalsh(np.cov(u.T)))[1]
-        return float(min(spread / SPREAD_NEEDED, 1.0) * min(len(m) / MIN_SAMPLES, 1.0))
 
     def _arrays(self):
         pick = np.linspace(0, len(self.samples) - 1, min(len(self.samples), FIT_POINTS)).astype(int)
         return (np.array([self.samples[i][1] for i in pick]),
                 np.array([self.samples[i][2] for i in pick]))
 
-    def try_fit(self, min_progress=1.0):
+    def _rotations(self):
+        """(spreads of the least- and second-least moved device axes, mean rotation matrix).
+        The spreads are the eigenvalues of mean (R_k - Rm)^T (R_k - Rm), which for rotations are
+        1 - (singular values of Rm)^2: only the mean matters."""
+        mean = self._arrays()[0].mean(axis=0)
+        sv = np.linalg.svd(mean, compute_uv=False)
+        return 1.0 - sv[0] ** 2, 1.0 - sv[1] ** 2, mean
+
+    @staticmethod
+    def _motion(least, second):
+        """0..1 for the motion: a turn about one axis moves two device axes (up to 0.5), a
+        second turn about another axis the third (the rest). Arrays work too."""
+        need = AXIS_SPREAD_NEEDED
+        return (np.minimum(second, need) + np.minimum(least, need)) / (2 * need)
+
+    @property
+    def progress(self):
+        """0..1: how far the collected motion is from enough. 1 = every device axis moved
+        AXIS_SPREAD_NEEDED (and MIN_SAMPLES)."""
+        if len(self.samples) < 10:
+            return 0.0
+        least, second, _ = self._rotations()
+        return float(self._motion(least, second) * min(len(self.samples) / MIN_SAMPLES, 1.0))
+
+    def target(self, R_now):
+        """Where to turn next, as (yaw, pitch) in degrees, None when the motion is enough.
+
+        Plans instead of reacting: since only the mean orientation matters (see _rotations), the
+        progress after any move is cheap to predict. Every reachable target (pan up to 120 deg,
+        tilt within +-HINT_PITCH, big pans only near level; a tripod head moves both at once,
+        so diagonals too) is scored by the progress gained along the straight path to it per
+        second of turning, and the best one is kept until it is reached (or HINT_TIMEOUT_S
+        passes), so the hint doesn't change its mind on the way."""
+        if len(self.samples) < 10:
+            return None
+        t = self.samples[-1][0]
+        least, second, mean = self._rotations()
+        if least >= AXIS_SPREAD_NEEDED:
+            self.goal = None
+            return None
+        yaw = np.arctan2(R_now[1, 0], R_now[0, 0])
+        pitch = np.arcsin(np.clip(R_now[2, 0], -1, 1))
+        if self.goal is not None:
+            gy, gp, since = self.goal
+            off = np.hypot(np.angle(np.exp(1j * (gy - yaw))), gp - pitch)
+            if off > HINT_REACHED and t - since < HINT_TIMEOUT_S:
+                return np.degrees(gy), np.degrees(gp)
+
+        # candidates: pan by d_yaw about world up, tilt to p_goal about the device's own Y
+        d_yaw, p_goal = np.meshgrid(np.radians(np.arange(-120, 121, 10)),
+                                    np.linspace(-HINT_PITCH, HINT_PITCH, 15))
+        d_yaw, p_goal = d_yaw.ravel(), p_goal.ravel()
+        # far enough to be worth a target; big pans only to near level (tilted, the legs are in the way)
+        ok = (np.hypot(d_yaw, p_goal - pitch) >= HINT_MIN_MOVE) & (
+            (np.abs(d_yaw) <= HINT_PAN_TILTED) | (np.abs(p_goal) <= HINT_PAN_PITCH))
+        d_yaw, p_goal = d_yaw[ok], p_goal[ok]
+        d_pitch = p_goal - pitch
+        s = np.linspace(0, 1, 8)[1:]          # points along the path
+        a = d_yaw[:, None] * s                # (C, m)
+        b = -d_pitch[:, None] * s             # look up = rotate about Y by minus
+        ca, sa, cb, sb = np.cos(a), np.sin(a), np.cos(b), np.sin(b)
+        z, o = np.zeros_like(a), np.ones_like(a)
+        Rz = np.stack([np.stack([ca, -sa, z], -1), np.stack([sa, ca, z], -1), np.stack([z, z, o], -1)], -2)
+        Ry = np.stack([np.stack([cb, z, sb], -1), np.stack([z, o, z], -1), np.stack([-sb, z, cb], -1)], -2)
+        path = Rz @ R_now @ Ry                # (C, m, 3, 3)
+        seconds = np.hypot(d_yaw, d_pitch) / HINT_SPEED + 0.5
+        w = (seconds - 0.5) * MAG_RATE_HZ / path.shape[1]  # samples each path point stands for
+        n = len(self.samples)
+        new_mean = (n * mean + w[:, None, None] * path.sum(axis=1)) / (n + w * path.shape[1])[:, None, None]
+        sv = np.linalg.svd(new_mean, compute_uv=False)
+        gain = self._motion(1.0 - sv[:, 0] ** 2, 1.0 - sv[:, 1] ** 2) - self._motion(least, second)
+        best = int(np.argmax(gain / seconds))
+        self.goal = (np.angle(np.exp(1j * (yaw + d_yaw[best]))), p_goal[best], t)
+        return np.degrees(self.goal[0]), np.degrees(self.goal[1])
+
+    def try_fit(self):
         """(A, c, rms_deg) when enough data fits well, else None."""
-        if self.progress < min_progress:
+        if self.progress < 1.0:
             return None
         A, c, rms = fit(*self._arrays())
         self.last_rms = rms
         return (A, c, rms) if rms <= MAX_RMS_DEG else None
-
-
-def load(path=DEFAULT_FILE):
-    """The last run's rotation, None if there is no usable file."""
-    try:
-        d = json.loads(pathlib.Path(path).read_text())
-        R = np.array(d["R"], dtype=float)
-    except (OSError, ValueError, KeyError):
-        return None
-    if R.shape != (3, 3) or not np.allclose(R @ R.T, np.eye(3), atol=1e-3):
-        return None
-    return R
-
-
-def save(R, rms_deg, n_samples, path=DEFAULT_FILE):
-    doc = {
-        "type": "magnetometer -> IMU axes rotation (field_imu = R @ field_mag)",
-        "created": datetime.datetime.now().isoformat(timespec="seconds"),
-        "R": np.round(R, 6).tolist(),
-        "mirrored": bool(np.linalg.det(R) < 0),
-        "rms_deg": round(rms_deg, 3),
-        "samples": n_samples,
-    }
-    text = json.dumps(doc, indent=2)
-    pathlib.Path(path).write_text(text + "\n")
-
-
-def same(a, b):
-    """True if two alignments agree within SAME_DEG (and are both mirrored or both not)."""
-    if np.sign(np.linalg.det(a)) != np.sign(np.linalg.det(b)):
-        return False
-    return np.degrees(angle_between(a, b)) <= SAME_DEG

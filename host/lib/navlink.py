@@ -3,7 +3,10 @@
 Wire format is documented in src/main.rs. One packet per request byte.
 """
 
+import datetime
+import gzip
 import json
+import pathlib
 import struct
 import sys
 import time
@@ -39,10 +42,9 @@ FLAG_IMU_BACKLOG = 1 << 2     # more samples waiting, next packet continues
 # per mag sample
 FLAG_MAG_GAP_BEFORE = 1 << 0  # samples lost right before this one
 FLAG_MAG_OVERFLOW = 1 << 1    # some axis out of range, values not trustworthy
-FLAG_MAG_DISTURBED = 1 << 2   # far from the calibration: something magnetic nearby
 
 # magnetometer calibration state (header mag_cal_status)
-MAG_CAL_STATUS = {0: "not calibrated", 1: "loaded (unchecked)", 2: "confirmed", 3: "suspect"}
+MAG_CAL_STATUS = {0: "not calibrated", 1: "loaded from EEPROM", 2: "confirmed"}
 MAG_CAL_FACES = ("+X", "-X", "+Y", "-Y", "+Z", "-Z")  # bit order of mag_cal_faces
 
 REQUEST_TIMEOUT_S = 0.5  # no packet start seen for this long -> ask again
@@ -82,7 +84,6 @@ class Packet:
     mag_cal_center: tuple  # (x, y, z); field = raw - center
     mag_cal_radius: int    # the field strength the calibration expects
     mag_cal_sigma: int     # center uncertainty of the running fit, None = no fit yet
-    mag_cal_residual: int  # RMS of |raw - center| - radius over ~3 s, None = none
     mag_cal_status: int    # see MAG_CAL_STATUS
     mag_cal_unsaved: bool  # differs from the EEPROM copy
     mag_cal_bins: int      # direction bins in the running fit, of 54
@@ -170,7 +171,6 @@ def parse_packet(packet: bytes, host_t: float) -> Packet:
         mag_cal_center=(h[19], h[20], h[21]),
         mag_cal_radius=h[22],
         mag_cal_sigma=None if h[23] == 0xFFFF else h[23],
-        mag_cal_residual=None if h[24] == 0xFFFF else h[24],
         mag_cal_status=h[25],
         mag_cal_unsaved=bool(h[26] & 1),
         mag_cal_bins=h[27],
@@ -266,8 +266,9 @@ def read_packets(ser):
         yield parse_packet(packet, host_t)
 
 
-# --- Recording file (written by record.py) ---
+# --- Recording file (written by Recorder) ---
 #
+# Gzip compressed when the name ends in .gz (Recorder always does that).
 # b"NAVREC1\n", one UTF-8 JSON line of metadata, then records, all little-endian:
 #   type (1 B: b"P" packet, b"M" mark) | host_t (f64, s since record start) | len (u32) | payload
 # A packet payload is the whole wire packet byte for byte, a mark payload is a UTF-8 label.
@@ -280,16 +281,20 @@ REC_HEADER_SIZE = struct.calcsize(REC_HEADER_FMT)  # 13 bytes
 def load_recording(path):
     """Returns (meta dict, packets, marks). marks is a list of (host_t, label)."""
     packets, marks = [], []
-    with open(path, "rb") as f:
+    opener = gzip.open if str(path).endswith(".gz") else open
+    with opener(path, "rb") as f:
         if f.read(len(REC_MAGIC)) != REC_MAGIC:
             raise ValueError(f"{path}: not a recording")
         meta = json.loads(f.readline())
         while True:
-            head = f.read(REC_HEADER_SIZE)
-            if len(head) < REC_HEADER_SIZE:
-                break  # end of file (or a record cut off by a crash)
-            kind, host_t, n = struct.unpack(REC_HEADER_FMT, head)
-            payload = f.read(n)
+            try:
+                head = f.read(REC_HEADER_SIZE)
+                if len(head) < REC_HEADER_SIZE:
+                    break  # end of file (or a record cut off by a crash)
+                kind, host_t, n = struct.unpack(REC_HEADER_FMT, head)
+                payload = f.read(n)
+            except (EOFError, zlib.error):
+                break  # gzip stream cut off by a crash: keep what came before
             if len(payload) < n:
                 break
             if kind == b"P":
@@ -297,6 +302,34 @@ def load_recording(path):
             elif kind == b"M":
                 marks.append((host_t, payload.decode("utf-8", "replace")))
     return meta, packets, marks
+
+
+class Recorder:
+    """Writes every packet to a gzip compressed recording, flushed every FLUSH_S so a crash loses
+    little."""
+
+    FLUSH_S = 5.0
+
+    def __init__(self, path, **meta):
+        self.path = pathlib.Path(path)
+        self.path.parent.mkdir(parents=True, exist_ok=True)
+        self.f = gzip.open(self.path, "wb", compresslevel=6)
+        self.t_ref = time.monotonic()
+        self.last_flush = self.t_ref
+        self.f.write(REC_MAGIC)
+        meta = {"start_wall": datetime.datetime.now().isoformat(timespec="seconds"),
+                "wire_magic": MAGIC.decode(), **meta}
+        self.f.write(json.dumps(meta).encode() + b"\n")
+
+    def packet(self, pkt):
+        self.f.write(struct.pack(REC_HEADER_FMT, b"P", pkt.host_t - self.t_ref, len(pkt.raw)))
+        self.f.write(pkt.raw)
+        if pkt.host_t - self.last_flush > self.FLUSH_S:
+            self.last_flush = pkt.host_t
+            self.f.flush()
+
+    def close(self):
+        self.f.close()
 
 
 def request_mag_cal_save(ser):

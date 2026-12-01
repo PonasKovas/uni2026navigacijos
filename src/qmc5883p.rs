@@ -90,7 +90,6 @@ const STALE_SAMPLES: u32 = 25; // 0.5 s
 // ---------------------------------------------------------------- public types
 pub const FLAG_GAP_BEFORE: u16 = 1 << 0; // samples lost right before this one
 pub const FLAG_OVERFLOW: u16 = 1 << 1; // some axis out of range, values not trustworthy
-pub const FLAG_DISTURBED: u16 = 1 << 2; // far from the calibration: something magnetic nearby
 
 #[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout)]
 #[repr(C)]
@@ -490,8 +489,8 @@ impl Qmc5883p {
 
             let now_s = Instant::now().as_secs() as u32;
             // frozen data says nothing about the field
-            if self.same_count < STALE_SAMPLES && self.cal.update(field, now_s) {
-                flags |= FLAG_DISTURBED;
+            if self.same_count < STALE_SAMPLES {
+                self.cal.update(field, now_s);
             }
 
             let sample = Sample { t_us, field, flags };

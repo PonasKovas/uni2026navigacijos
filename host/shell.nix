@@ -12,6 +12,6 @@ pkgs.mkShell {
 
   shellHook = ''
     echo "Python environment loaded (pyserial, numpy, matplotlib)."
-    echo "Run: python show_raw_data.py, python calibrate_accel.py"
+    echo "Run: python show_raw_data.py, python calibrate_accel.py, python map_room.py"
   '';
 }

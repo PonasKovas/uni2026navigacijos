@@ -23,7 +23,7 @@ MAX_CAP = 5000.0
 MAG_TRAIL = 600  # samples, 12 s at 50 Hz
 MAG_LIM_UT = 100.0
 
-MAG_STATUS_LT = {0: "nekalibruotas", 1: "įkeltas iš EEPROM (netikrintas)", 2: "patvirtintas", 3: "įtartinas"}
+MAG_STATUS_LT = {0: "nekalibruotas", 1: "įkeltas iš EEPROM", 2: "patvirtintas"}
 
 # --- Shared State ---
 data_lock = threading.Lock()

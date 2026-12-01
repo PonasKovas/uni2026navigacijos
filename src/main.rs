@@ -29,7 +29,7 @@ use embassy_stm32::{
     },
     usart::{RingBufferedUartRx, Uart},
 };
-use embassy_time::{Duration, Timer, with_timeout};
+use embassy_time::{Duration, Timer, block_for, with_timeout};
 use static_cell::ConstStaticCell;
 use zerocopy::{Immutable, IntoBytes, KnownLayout};
 
@@ -124,8 +124,8 @@ struct Header {
     mag_cal_center: [i16; 3], // LSB; all 0 while not calibrated
     mag_cal_radius: u16,      // LSB, the field strength the calibration expects
     mag_cal_sigma: u16,       // LSB, center uncertainty of the running fit, 0xffff = no fit yet
-    mag_cal_residual: u16,    // LSB, RMS of |raw - center| - radius over ~3 s, 0xffff = none
-    mag_cal_status: u8,       // 0 not calibrated, 1 loaded from EEPROM (unchecked), 2 confirmed, 3 suspect
+    _reserved: u16,           // was the residual check (removed); keeps the layout of recordings
+    mag_cal_status: u8,       // 0 not calibrated, 1 loaded from EEPROM, 2 confirmed by this run's fit
     mag_cal_flags: u8,        // bit 0: differs from the EEPROM copy (send 'S' to save)
     mag_cal_bins: u8,         // direction bins in the running fit, of 54
     mag_cal_faces: u8,        // bit i: cube face i (+X -X +Y -Y +Z -Z) has enough bins
@@ -189,7 +189,7 @@ async fn main(spawner: Spawner) {
         div: PllDiv::DIV2,
     });
 
-    let p = embassy_stm32::init(config);
+    let mut p = embassy_stm32::init(config);
 
     // Pins are for the NUCLEO-L073RZ, Arduino header names in comments. One header per sensor:
     //   A0-A4  magnetometer, plugged in directly  VCC GND SCL SDA (DRDY unused)
@@ -298,6 +298,13 @@ async fn main(spawner: Spawner) {
             p.EXTI5,
             Pull::Down, // a missing wire reads low instead of floating
             Irqs,
+        );
+
+        // an MCU reset in the middle of a read leaves the MPU holding SDA low (it still waits for
+        // the rest of its byte), and every I2C start then fails with "arbitration lost"
+        i2c_unstick(
+            OutputOpenDrain::new(p.PA8.reborrow(), Level::High, Speed::Low),
+            OutputOpenDrain::new(p.PB4.reborrow(), Level::High, Speed::Low),
         );
 
         // 100 kHz and slow edges: at 400 kHz with fast edges reads sometimes went bad
@@ -452,7 +459,7 @@ async fn main(spawner: Spawner) {
             mag_cal_center: cal.map_or([0; 3], |c| c.center.map(|v| v as i16)),
             mag_cal_radius: cal.map_or(0, |c| c.radius as u16),
             mag_cal_sigma: report.and_then(|r| r.fit_sigma).map_or(u16::MAX, sat_u16),
-            mag_cal_residual: report.and_then(|r| r.residual_rms).map_or(u16::MAX, sat_u16),
+            _reserved: 0,
             mag_cal_status: report.map_or(0, |r| r.status as u8),
             mag_cal_flags: report.is_some_and(|r| r.unsaved) as u8,
             mag_cal_bins: report.map_or(0, |r| r.bins),
@@ -557,5 +564,47 @@ async fn receive_accel_cal(rx: &mut RingBufferedUartRx<'static>) {
     match accelcal::save(mpu6050::ACCEL_SETTINGS, &cal).await {
         Ok(()) => info!("accel calibration received and saved to EEPROM: offset {} g", cal.offset),
         Err(e) => error!("accel calibration upload: EEPROM write failed: {}", e),
+    }
+}
+
+/// Frees an I2C bus a slave holds after the MCU reset mid-transfer: clock SCL until the slave
+/// lets go of SDA (at most 9 clocks: the rest of its byte plus the ACK), then send a STOP.
+/// If SDA stays low the I2C init after this fails, as loudly as before.
+fn i2c_unstick(mut scl: OutputOpenDrain<'_>, mut sda: OutputOpenDrain<'_>) {
+    const HALF_PERIOD: Duration = Duration::from_micros(5); // 100 kHz
+    block_for(HALF_PERIOD);
+    if sda.is_high() && scl.is_high() {
+        return;
+    }
+    let scl_was_high = scl.is_high();
+    let mut clocks = 0;
+    while sda.is_low() && clocks < 9 {
+        scl.set_low();
+        block_for(HALF_PERIOD);
+        scl.set_high();
+        block_for(HALF_PERIOD);
+        clocks += 1;
+    }
+    // STOP: SDA rises while SCL is high
+    scl.set_low();
+    block_for(HALF_PERIOD);
+    sda.set_low();
+    block_for(HALF_PERIOD);
+    scl.set_high();
+    block_for(HALF_PERIOD);
+    sda.set_high();
+    block_for(HALF_PERIOD);
+    // a powered slave stuck mid-byte holds only SDA; both low = it has no power (its pins
+    // clamp the lines through their protection diodes) or a line is shorted to GND
+    if sda.is_high() && scl.is_high() {
+        warn!("I2C3: SDA was held low (reset mid-transfer?), freed after {} clocks", clocks);
+    } else {
+        error!(
+            "I2C3: bus held low: SCL was {}, after {} clocks SCL {} SDA {}. MPU powered? wires?",
+            if scl_was_high { "high" } else { "LOW" },
+            clocks,
+            if scl.is_high() { "high" } else { "LOW" },
+            if sda.is_high() { "high" } else { "LOW" },
+        );
     }
 }

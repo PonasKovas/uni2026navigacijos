@@ -39,9 +39,8 @@ class MagSample:
     t: float              # s, MCU time (middle of the measurement)
     field: np.ndarray     # µT, hard-iron corrected, in the MAGNETOMETER's axes
     expected_ut: float    # field strength the calibration expects
-    usable: bool          # calibrated, not over range. The MCU's "disturbed" flag is NOT used: it
-                          # judges with the MCU's hard-iron offset, which can be a few µT off on the
-                          # tripod. The host corrects that offset and judges for itself.
+    usable: bool          # calibrated, not over range (whether it fits is judged later, with the
+                          # leftover offset the host finds for this setup)
     gap: bool             # samples were lost right before this one
 
 

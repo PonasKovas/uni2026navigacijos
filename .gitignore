@@ -5,8 +5,8 @@ __pycache__/
 # recorded data and analysis outputs, anywhere in the tree
 *.csv
 *.navrec
+*.navrec.gz
+*.ply
 host/from_pc/
 host/atstumas iki sienos
 
-# host-local, refitted every run
-host/mag_alignment.json

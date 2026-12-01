@@ -9,13 +9,9 @@
 //! small sigma, small residuals.
 //!
 //! Status: not calibrated -> (fit converges) -> confirmed. With an EEPROM copy it starts as
-//! loaded (used right away, not checked yet) and becomes confirmed once samples from enough
-//! directions agree with it, or a converged fit from this run replaces it. A confirmed fit
-//! keeps following slow changes. Residuals (|m - c| - r) of new samples are checked against the
-//! calibration in use: a sample far off is flagged disturbed (and kept out of the bins while
-//! confirmed, so passing a steel door doesn't bend the fit).
-//! Disturbed samples across many directions for a few seconds = suspect: the calibration in use
-//! stays, but the bins start over, and whatever the new fit converges to replaces it.
+//! loaded (used right away) until a converged fit from this run replaces it. A confirmed fit
+//! keeps following slow changes. Whether single samples fit is judged by the host, which
+//! corrects what is left of the offset for its setup.
 //! All values in raw LSB of the magnetometer's range.
 
 use crate::eeprom;
@@ -27,16 +23,10 @@ const N_BINS: usize = 54; // 6 cube faces x 3 x 3
 const MIN_FACE_BINS: usize = 2; // converged needs this many bins on every cube face: a fit from
 // one side of the sphere gets pulled off by the model error and its sigma doesn't show it (tested:
 // 13 bins with -Y empty landed 3.4 uT from a 27-bin fit while claiming sigma 0.54 uT)
-const CONFIRM_BINS: u32 = 8; // a loaded calibration is confirmed by agreeing samples in this many bins
 const SIGMA_OK_UT: f32 = 1.0; // center 1-sigma below this = converged
 const FIT_RMS_MAX_FRAC: f32 = 0.1; // fit residual RMS below this fraction of r = converged
 const BIN_MAX_AGE_S: u16 = 300; // older bins stop counting, so the fit follows slow changes
 const REBIN_MAX_SIGMA_FRAC: f32 = 0.25; // regroup bins around a fit's center once sigma < this * r
-const DISTURB_MIN_UT: f32 = 3.0; // a sample is disturbed when its residual is over
-const DISTURB_FRAC: f32 = 0.15; //   max(DISTURB_MIN_UT, DISTURB_FRAC * r)
-const SUSPECT_SECS: usize = 3; // over this many seconds,
-const SUSPECT_BAD_FRAC_PCT: u32 = 50; //   more than this % of samples disturbed,
-const SUSPECT_MIN_BINS: u32 = 4; //   in at least this many directions = suspect
 const SAVE_MOVE_UT: f32 = 1.0; // center or radius moved this much = a different calibration
 
 // ---------------------------------------------------------------- public types
@@ -44,9 +34,8 @@ const SAVE_MOVE_UT: f32 = 1.0; // center or radius moved this much = a different
 #[repr(u8)]
 pub enum Status {
     NotCalibrated = 0,
-    Loaded = 1, // from EEPROM, not yet checked against this run's data
+    Loaded = 1, // from EEPROM, no converged fit in this run yet
     Confirmed = 2,
-    Suspect = 3, // calibration in use doesn't match the data, a new fit is collecting
 }
 
 #[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout)]
@@ -71,8 +60,6 @@ pub struct Report {
     /// bit i set when cube face i of directions (+X -X +Y -Y +Z -Z, 9 bins each) has enough
     /// bins for a fit to count (MIN_FACE_BINS)
     pub faces_covered: u8,
-    /// residual RMS of recent samples against `cal`
-    pub residual_rms: Option<f32>,
     /// the calibration in use differs from the one in EEPROM (or nothing is saved)
     pub unsaved: bool,
 }
@@ -89,22 +76,6 @@ const BIN_EMPTY: Bin = Bin {
     m: [0; 3],
     t_s: 0,
     used: false,
-};
-
-/// One second of residual checks.
-#[derive(Clone, Copy)]
-struct Chunk {
-    n: u32,
-    n_bad: u32,
-    sum_e2: f32,
-    bad_bins: u64,
-}
-
-const CHUNK_EMPTY: Chunk = Chunk {
-    n: 0,
-    n_bad: 0,
-    sum_e2: 0.0,
-    bad_bins: 0,
 };
 
 struct Fit {
@@ -125,11 +96,7 @@ pub struct MagCal {
     saved: Option<Cal>,
     /// the host asked to save the calibration in use
     save_requested: bool,
-    chunks: [Chunk; SUSPECT_SECS],
-    chunk: usize,
     last_fit: Option<Fit>,
-    /// bins where samples agreed with a loaded calibration
-    agree_bins: u64,
 }
 
 fn sqrtf(x: f32) -> f32 {
@@ -210,10 +177,7 @@ impl MagCal {
             },
             saved: loaded,
             save_requested: false,
-            chunks: [CHUNK_EMPTY; SUSPECT_SECS],
-            chunk: 0,
             last_fit: None,
-            agree_bins: 0,
         }
     }
 
@@ -223,44 +187,18 @@ impl MagCal {
         dist(a.center, b.center) > lim || libm::fabsf(a.radius - b.radius) > lim
     }
 
-    fn disturb_limit(&self, cal: &Cal) -> f32 {
-        (DISTURB_MIN_UT * self.lsb_per_ut).max(DISTURB_FRAC * cal.radius)
-    }
-
-    /// Every sample. Returns true if it's disturbed (far from the calibration in use).
-    pub fn update(&mut self, m: [i16; 3], now_s: u32) -> bool {
-        let mf = [m[0] as f32, m[1] as f32, m[2] as f32];
+    /// Every sample: the latest one per direction goes into the fit.
+    pub fn update(&mut self, m: [i16; 3], now_s: u32) {
         let bin = bin_index([
-            mf[0] - self.bin_center[0],
-            mf[1] - self.bin_center[1],
-            mf[2] - self.bin_center[2],
+            m[0] as f32 - self.bin_center[0],
+            m[1] as f32 - self.bin_center[1],
+            m[2] as f32 - self.bin_center[2],
         ]);
-
-        let mut disturbed = false;
-        if let Some(cal) = self.active {
-            let e = dist(mf, cal.center) - cal.radius;
-            disturbed = libm::fabsf(e) > self.disturb_limit(&cal);
-            let c = &mut self.chunks[self.chunk];
-            c.n += 1;
-            c.sum_e2 += e * e;
-            if disturbed {
-                c.n_bad += 1;
-                c.bad_bins |= 1u64 << bin;
-            }
-            if !disturbed && self.status == Status::Loaded {
-                self.agree_bins |= 1u64 << bin;
-            }
-        }
-
-        // while confirmed, disturbed samples would only bend a good fit
-        if !(disturbed && self.status == Status::Confirmed) {
-            self.bins[bin] = Bin {
-                m,
-                t_s: now_s as u16,
-                used: true,
-            };
-        }
-        disturbed
+        self.bins[bin] = Bin {
+            m,
+            t_s: now_s as u16,
+            used: true,
+        };
     }
 
     fn fit(&mut self, now_s: u32) -> Option<Fit> {
@@ -357,38 +295,6 @@ impl MagCal {
 
     /// Once a second. Returns a calibration to save to EEPROM now, if any.
     pub fn tick(&mut self, now_s: u32) -> Option<Cal> {
-        // suspect: disturbed samples across many directions for SUSPECT_SECS
-        if matches!(self.status, Status::Confirmed | Status::Loaded) {
-            let (n, bad, dirs) = self.chunks.iter().fold((0, 0, 0u64), |(n, b, d), c| {
-                (n + c.n, b + c.n_bad, d | c.bad_bins)
-            });
-            if n > 0
-                && bad * 100 > n * SUSPECT_BAD_FRAC_PCT
-                && dirs.count_ones() >= SUSPECT_MIN_BINS
-            {
-                warn!(
-                    "magcal: suspect, {}/{} samples disturbed in {} directions",
-                    bad,
-                    n,
-                    dirs.count_ones()
-                );
-                if self.status == Status::Confirmed {
-                    // the bins hold the old situation; a loaded one's bins are all from this run
-                    self.bins = [BIN_EMPTY; N_BINS];
-                }
-                self.status = Status::Suspect;
-            }
-        }
-        if self.status == Status::Loaded && self.agree_bins.count_ones() >= CONFIRM_BINS {
-            info!(
-                "magcal: loaded calibration confirmed, samples agree in {} directions",
-                self.agree_bins.count_ones()
-            );
-            self.status = Status::Confirmed;
-        }
-        self.chunk = (self.chunk + 1) % SUSPECT_SECS;
-        self.chunks[self.chunk] = CHUNK_EMPTY;
-
         let fit = self.fit(now_s);
         let mut save = None;
         if let Some(f) = &fit {
@@ -407,10 +313,6 @@ impl MagCal {
                         "magcal: confirmed, center {} LSB, radius {} LSB, sigma {} LSB, {} bins",
                         f.cal.center, f.cal.radius, f.cal.sigma, f.bins
                     );
-                }
-                if changed {
-                    // those residuals were against the calibration being replaced
-                    self.chunks = [CHUNK_EMPTY; SUSPECT_SECS];
                 }
                 self.active = Some(f.cal);
                 self.status = Status::Confirmed;
@@ -452,10 +354,6 @@ impl MagCal {
                 .filter(|b| b.used)
                 .count() as u8
         });
-        let (n, sum_e2) = self
-            .chunks
-            .iter()
-            .fold((0, 0.0), |(n, s), c| (n + c.n, s + c.sum_e2));
         Report {
             status: self.status,
             cal: self.active,
@@ -464,7 +362,6 @@ impl MagCal {
             faces_covered: (0..6)
                 .filter(|&i| faces[i] as usize >= MIN_FACE_BINS)
                 .fold(0, |m, i| m | 1 << i),
-            residual_rms: (n > 0).then(|| sqrtf(sum_e2 / n as f32)),
             unsaved: self
                 .active
                 .is_some_and(|a| self.saved.is_none_or(|s| self.far(&s, &a))),

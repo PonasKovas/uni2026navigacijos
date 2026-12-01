@@ -6,7 +6,7 @@ and a bias error, with their covariance P.
 
 - predict (every gyro sample): rotate by (gyro - b) * dt. Uncertainty grows.
 - accel update: the accelerometer at rest measures "up" in body axes. Corrects pitch and roll
-  (and through P the x/y gyro bias), never yaw. Skipped while the device swings (|a| off 1 g,
+  (and through P the gyro bias), never yaw (masked, even where P links them). Skipped while the device swings (|a| off 1 g,
   fast rotation); what still doesn't fit is thrown out by a chi-square test on the innovation.
 - mag update: only the heading of the field's horizontal part, after tilting it level with the
   current pitch/roll, so the magnetometer's errors can't reach pitch/roll. Corrects yaw (and the
@@ -36,6 +36,10 @@ MAG_MAX_NORM_ERROR = 0.2       # fraction off the expected field strength
 CHI2_GATE = {1: 10.83, 3: 16.27}  # 99.9 %
 
 E_Z = np.array([0.0, 0.0, 1.0])
+# error states: rotation about world x, y, z (z = yaw), gyro bias x, y, z
+ALL = np.ones(6)
+NOT_YAW = np.array([1, 1, 0, 1, 1, 1.0])  # the accelerometer knows nothing about yaw
+BIAS_ONLY = np.array([0, 0, 0, 1, 1, 1.0]) # a still moment: the bias, not the orientation
 
 
 def _wrap(a):
@@ -50,16 +54,10 @@ class Attitude:
         # yaw starts known exactly (it is defined as 0 here), tilt and bias are not
         self.P = np.diag([tilt_sigma**2, tilt_sigma**2, 1e-8, *[bias_sigma**2] * 3])
         self.mag_ref = None  # reference heading of the horizontal field, rad
-        self.stats = {"accel": [0, 0], "mag": [0, 0], "still": [0, 0]}  # [used, rejected]
 
     @property
     def R(self):
         return quat_to_matrix(self.q)
-
-    @property
-    def sigma_deg(self):
-        """1-sigma of the rotation error around world x, y, z, degrees."""
-        return np.degrees(np.sqrt(np.diag(self.P)[:3]))
 
     def predict(self, dt, gyro):
         R = self.R
@@ -69,31 +67,30 @@ class Attitude:
         Q = np.diag([GYRO_NOISE**2 * dt] * 3 + [GYRO_BIAS_WALK**2 * dt] * 3)
         self.P = F @ self.P @ F.T + Q
 
-    def _update(self, H, r, noise_var, kind, gate=True):
+    def _update(self, H, r, noise_var, gate=True, touches=ALL):
+        """touches: which of the 6 error states this update may change (the rest stay, even if
+        the covariance links them; Joseph form keeps P right for such a gain)."""
         S = H @ self.P @ H.T + noise_var * np.eye(len(r))
         S_inv = np.linalg.inv(S)
         if gate and float(r @ S_inv @ r) > CHI2_GATE[len(r)]:
-            self.stats[kind][1] += 1
-            return False
-        K = self.P @ H.T @ S_inv
+            return  # doesn't fit what the filter knows: a bump, a magnet
+        K = (self.P @ H.T @ S_inv) * touches[:, None]
         dx = K @ r
         self.q = quat_normalize(quat_mul(quat_exp(dx[0:3]), self.q))
         self.bias += dx[3:6]
         I_KH = np.eye(6) - K @ H
         self.P = I_KH @ self.P @ I_KH.T + noise_var * K @ K.T  # Joseph form: stays symmetric
-        self.stats[kind][0] += 1
-        return True
 
     def update_accel(self, accel, gyro):
         """accel in g (calibrated), gyro in rad/s (raw, only to judge the motion)."""
         norm = np.linalg.norm(accel)
         if abs(norm - 1.0) > ACCEL_MAX_NORM_ERROR or np.linalg.norm(gyro - self.bias) > ACCEL_MAX_RATE:
-            return False
+            return  # not mostly gravity right now
         R = self.R
         r = accel / norm - R.T @ E_Z
         H = np.zeros((3, 6))
         H[:, 0:3] = R.T @ skew(E_Z)
-        return self._update(H, r, ACCEL_NOISE**2, "accel")
+        self._update(H, r, ACCEL_NOISE**2, touches=NOT_YAW)
 
     def _heading(self, mag_body):
         m = self.R @ mag_body
@@ -102,38 +99,25 @@ class Attitude:
 
     def set_mag_reference(self, mag_body):
         """Take the field's current heading as the reference: from now on the magnetometer holds
-        yaw where it is (no jump). True if it could."""
+        yaw where it is (no jump). Not while the field is too steep to give a heading."""
         heading, horizontal = self._heading(mag_body)
-        if horizontal < MAG_MIN_HORIZONTAL_UT:
-            return False
-        self.mag_ref = heading
-        return True
+        if horizontal >= MAG_MIN_HORIZONTAL_UT:
+            self.mag_ref = heading
 
     def update_mag(self, mag_body, expected_ut):
-        """mag_body in µT, hard-iron corrected AND rotated into the IMU's axes."""
-        if self.mag_ref is None:
-            return False
-        if abs(np.linalg.norm(mag_body) / expected_ut - 1.0) > MAG_MAX_NORM_ERROR:
-            self.stats["mag"][1] += 1
-            return False
+        """mag_body in µT, hard-iron corrected AND rotated into the device's axes."""
+        if self.mag_ref is None or abs(np.linalg.norm(mag_body) / expected_ut - 1.0) > MAG_MAX_NORM_ERROR:
+            return  # no reference yet, or the field is bent (a magnet, steel nearby)
         heading, horizontal = self._heading(mag_body)
         if horizontal < MAG_MIN_HORIZONTAL_UT:
-            return False
+            return
         H = np.zeros((1, 6))
         H[0, 2] = 1.0
         r = np.array([_wrap(self.mag_ref - heading)])
-        return self._update(H, r, MAG_HEADING_NOISE**2, "mag")
+        self._update(H, r, MAG_HEADING_NOISE**2)
 
     def update_still(self, gyro_mean):
         """The device is still: the mean gyro over the window is the bias (zero-rate update)."""
         H = np.zeros((3, 6))
         H[:, 3:6] = np.eye(3)
-        self._update(H, gyro_mean - self.bias, STILL_RATE_NOISE**2, "still", gate=False)
-
-    def rezero_yaw(self):
-        """Turn the world frame so the current heading becomes yaw 0."""
-        R = self.R
-        yaw = np.arctan2(R[1, 0], R[0, 0])
-        self.q = quat_normalize(quat_mul(quat_exp(np.array([0.0, 0.0, -yaw])), self.q))
-        if self.mag_ref is not None:
-            self.mag_ref = _wrap(self.mag_ref - yaw)
+        self._update(H, gyro_mean - self.bias, STILL_RATE_NOISE**2, gate=False, touches=BIAS_ONLY)
