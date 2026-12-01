@@ -7,3 +7,6 @@ __pycache__/
 *.navrec
 host/from_pc/
 host/atstumas iki sienos
+
+# host-local, refitted every run
+host/mag_alignment.json

@@ -50,17 +50,17 @@ UPLOAD_CONFIRM_PACKETS = 45  # ~3 s: the MCU must report the uploaded calibratio
 SIDES = ("+X", "-X", "+Y", "-Y", "+Z", "-Z")
 SIDE_AXIS = {s: ("XYZ".index(s[1]), 1 if s[0] == "+" else -1) for s in SIDES}
 
-# --- look ---
-BG = "#14161f"
-PANEL = "#1f2230"
-EDGE = "#2c3042"
-TEXT = "#e6e8ef"
-MUTED = "#8a90a6"
-PENDING = "#4a4f63"
-ACTIVE = "#f6b93b"
-DONE = "#2ecc71"
-VECTOR = "#4aa3ff"
-WARN = "#ff6b6b"
+# --- look (light) ---
+BG = "#f6f7fa"
+PANEL = "#ffffff"
+EDGE = "#d5d9e2"
+TEXT = "#1f2330"
+MUTED = "#6b7285"
+PENDING = "#b8bdc9"
+ACTIVE = "#d98a00"
+DONE = "#1e9e57"
+VECTOR = "#2f7fd8"
+WARN = "#d64545"
 
 
 class Side:
