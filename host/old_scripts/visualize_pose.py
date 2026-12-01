@@ -7,7 +7,8 @@
 Keys: space = pause, left/right = -/+ 5 s, q = quit.
 Left: the sensor in the world (Z up, X = initial look direction). Red = look direction (+X),
 green = +Y, blue = grid up (+Z). Pose files: black arm from the pivot, gray = last 10 s of the
-ToF position. Track files: gray = the whole path so far. Right: yaw/pitch/roll (and position
+ToF position. Track files: gray = the whole path so far, view starts 0.5 m wide and grows
+smoothly to follow the path. Right: yaw/pitch/roll (and position
 for track files) with the current time.
 """
 
@@ -46,20 +47,28 @@ def main():
 
     fig = plt.figure(figsize=(15, 7))
     ax = fig.add_subplot(1, 2, 1, projection="3d")
+    # path so far fits in [lo, hi] at sample i
+    lo, hi = np.minimum.accumulate(pos), np.maximum.accumulate(pos)
+
+    def track_view(i):
+        """Cube around the path so far with a 20% margin, at least 0.5 m wide."""
+        return (lo[i] + hi[i]) / 2, max(0.25, 0.6 * (hi[i] - lo[i]).max())
+
+    def set_view(c, r):
+        ax.set_xlim(c[0] - r, c[0] + r)
+        ax.set_ylim(c[1] - r, c[1] + r)
+        ax.set_zlim(c[2] - r, c[2] + r)
+
     if track:
-        # cube around the whole path
-        c = (pos.min(axis=0) + pos.max(axis=0)) / 2
-        r = max(0.3, 0.6 * np.ptp(pos, axis=0).max())
+        c, r = track_view(0)
     else:
         c = np.zeros(3)
         r = max(0.15, 1.6 * np.abs(pos).max())
-    ax.set_xlim(c[0] - r, c[0] + r)
-    ax.set_ylim(c[1] - r, c[1] + r)
-    ax.set_zlim(c[2] - r, c[2] + r)
+    set_view(c, r)
     ax.set_box_aspect([1, 1, 1])
-    ax.set_xlabel("X [m] (initial look)")
-    ax.set_ylabel("Y [m] (left)")
-    ax.set_zlabel("Z [m] (up)")
+    ax.set_xlabel("X [m] (pradinė žiūros kryptis)")
+    ax.set_ylabel("Y [m] (kairėn)")
+    ax.set_zlabel("Z [m] (aukštyn)")
     ax.plot([0], [0], [0], "ko", ms=5)  # pivot, or the start for track files
     if not track:
         ax.plot([-r, r], [0, 0], [0, 0], color="0.85", lw=0.8)
@@ -73,7 +82,7 @@ def main():
     rows = 4 if track else 3
     axs = [fig.add_subplot(rows, 2, 2 * k + 2) for k in range(rows)]
     cursors = []
-    for a, y, name in zip(axs, (yaw, pitch, roll), ("yaw [°]", "pitch [°] (up +)", "roll [°]")):
+    for a, y, name in zip(axs, (yaw, pitch, roll), ("posūkis [°]", "polinkis [°] (aukštyn +)", "posvyris [°]")):
         a.plot(t, y, lw=1)
         a.fill_between(t, y.min(), y.max(), where=still, color="#1baf7a", alpha=0.15, lw=0)
         a.set_ylabel(name)
@@ -82,11 +91,11 @@ def main():
     if track:
         for k, (name, col) in enumerate(zip("XYZ", ("#e74c3c", "#2ecc71", "#3498db"))):
             axs[3].plot(t, pos[:, k], color=col, lw=1, label=name)
-        axs[3].set_ylabel("position [m]")
+        axs[3].set_ylabel("padėtis [m]")
         axs[3].legend(loc="upper right", fontsize=8)
         axs[3].grid(True, ls=":", alpha=0.5)
         cursors.append(axs[3].axvline(0, color="k", lw=1))
-    axs[-1].set_xlabel("t [s] (green = still)")
+    axs[-1].set_xlabel("t [s] (žalia = nejuda)")
 
     state = {"t0": time.monotonic(), "offset": 0.0, "paused": False, "pause_t": 0.0}
 
@@ -108,13 +117,20 @@ def main():
         state["t0"], state["offset"] = time.monotonic(), cur
 
     fig.canvas.mpl_connect("key_press_event", on_key)
-    arrow = 0.4 * r
+    view = {"c": c, "r": r}
 
     def update(_):
         cur = now()
         if cur > t[-1]:  # loop
             state["t0"], state["offset"], cur = time.monotonic(), 0.0, 0.0
         i = int(np.clip(np.searchsorted(t, cur), 0, len(t) - 1))
+        if track:
+            c, r = track_view(i)
+            if r != view["r"] or not np.array_equal(c, view["c"]):
+                set_view(c, r)
+                view["c"], view["r"] = c, r
+        r = view["r"]
+        arrow = 0.4 * r
         p0 = pos[i]
         if not track:
             arm.set_data([0, p0[0]], [0, p0[1]])
@@ -129,14 +145,14 @@ def main():
         far = p0 + 2.5 * r * qrot(q[i], np.array([1.0, 0, 0]))
         ray.set_data([p0[0], far[0]], [p0[1], far[1]])
         ray.set_3d_properties([p0[2], far[2]])
-        title.set_text(f"t {t[i]:6.1f} s   yaw {yaw[i]:+7.1f}°  pitch {pitch[i]:+6.1f}°  roll {roll[i]:+5.1f}°"
-                       + ("   PAUSED" if state["paused"] else ""))
+        title.set_text(f"t {t[i]:6.1f} s   posūkis {yaw[i]:+7.1f}°  polinkis {pitch[i]:+6.1f}°  posvyris {roll[i]:+5.1f}°"
+                       + ("   PAUZĖ" if state["paused"] else ""))
         for c in cursors:
             c.set_xdata([t[i], t[i]])
         return []
 
     ani = animation.FuncAnimation(fig, update, interval=33, blit=False, cache_frame_data=False)  # noqa: F841
-    fig.suptitle(f"{args.pose_csv}   (space = pause, ←/→ = ∓5 s, q = quit)")
+    fig.suptitle(f"{args.pose_csv}   (tarpas = pauzė, ←/→ = ∓5 s, q = išeiti)")
     fig.tight_layout(rect=(0, 0, 1, 0.95))
     plt.show()
 

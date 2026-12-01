@@ -23,7 +23,7 @@ import time
 
 import numpy as np
 
-import navlink
+from lib import navlink
 
 COLUMNS = "seq,host_t,mcu_t_us,flags,ax,ay,az,gx,gy,gz,temp"
 STATUS_PERIOD_S = 0.5
@@ -44,7 +44,6 @@ def cmd_record(args):
 
     n_samples = n_packets = n_gaps = n_clipped = n_marks = 0
     next_seq = None
-    angle = np.zeros(3)  # rough live angle, boot bias only
     temp = float("nan")
     last_status = 0.0
 
@@ -60,8 +59,6 @@ def cmd_record(args):
                     f.write(f"# imu_rate_hz={pkt.imu_rate_hz}\n")
                     f.write(f"# accel_lsb_per_g={pkt.accel_scale}\n")
                     f.write(f"# gyro_lsb_per_dps={pkt.gyro_scale}\n")
-                    f.write(f"# boot_gyro_bias={','.join(str(b) for b in pkt.gyro_bias)}\n")
-                    f.write(f"# boot_bias_valid={int(bool(pkt.flags & navlink.FLAG_IMU_BIAS_VALID))}\n")
                     f.write(f"# columns={COLUMNS}\n")
                 n_packets += 1
 
@@ -80,7 +77,6 @@ def cmd_record(args):
                 if pkt.n_imu > 0:
                     next_seq = pkt.imu_seq0 + pkt.n_imu
                     n_samples += pkt.n_imu
-                    angle += pkt.gyro_dps.sum(axis=0) / pkt.imu_rate_hz
                     temp = float(pkt.temp_c.mean())
 
                 while not marks.empty():
@@ -94,7 +90,7 @@ def cmd_record(args):
                     last_status = now
                     sys.stderr.write(
                         f"\r{host_t:7.1f} s  {n_samples:7d} samples  gaps {n_gaps}  clipped {n_clipped}"
-                        f"  {temp:6.2f} °C  angle≈ X{angle[0]:+8.2f} Y{angle[1]:+8.2f} Z{angle[2]:+8.2f}°  "
+                        f"  {temp:6.2f} °C  "
                     )
                     sys.stderr.flush()
 
@@ -151,7 +147,6 @@ class Log:
                 c = json.load(f)
             self.acc = (self.acc - np.array(c["offset"])) @ np.array(c["inverse"]).T
         self.temp = navlink.temp_to_c(d[:, 10])       # °C
-        self.boot_bias = np.array([float(b) for b in self.meta["boot_gyro_bias"].split(",")]) / gyro_scale
 
         self.n_clipped = int(np.count_nonzero(self.flags & navlink.FLAG_IMU_CLIPPED))
         nominal = float(self.meta.get("imu_rate_hz", 200))
@@ -336,8 +331,7 @@ def estimate_bias(log, seconds):
     window = log.gyro[:n]
     bias = window.mean(axis=0)
     spread = np.ptp(moving_mean(window - bias, 0.2 * log.rate), axis=0)
-    print(f"gyro bias from first {seconds:g} s [°/s]: " + "  ".join(f"{v:+.4f}" for v in bias)
-          + "   (boot: " + "  ".join(f"{v:+.4f}" for v in log.boot_bias) + ")")
+    print(f"gyro bias from first {seconds:g} s [°/s]: " + "  ".join(f"{v:+.4f}" for v in bias))
     if np.any(spread > 0.5):
         print("WARNING: sensor does not look still during the bias window "
               f"(smoothed spread {np.round(spread, 2)} °/s)")
@@ -349,8 +343,10 @@ def estimate_bias(log, seconds):
 def cmd_analyze(args):
     log = Log(args.log, args.rate, args.until, args.calib)
     log.summary()
-    bias_s = args.bias_seconds if args.bias_seconds > 0 else 5.0
-    bias = log.boot_bias if args.bias_seconds == 0 else estimate_bias(log, args.bias_seconds)
+    if args.bias_seconds <= 0:
+        sys.exit("--bias-seconds must be > 0")
+    bias_s = args.bias_seconds
+    bias = estimate_bias(log, bias_s)
 
     # Level frame from gravity at the start: world Z = up, yaw 0 = initial heading.
     up = log.acc[: int(bias_s * log.rate)].mean(axis=0)
@@ -428,18 +424,18 @@ def cmd_analyze(args):
     fig, axs = plt.subplots(4, 1, sharex=True, figsize=(14, 10))
     names, colors = "XYZ", ["#e74c3c", "#2ecc71", "#3498db"]
     for i in range(3):
-        axs[0].plot(log.t, omega[:, i], color=colors[i], lw=0.6, label=f"body {names[i]} (sensor {axis_names[i]})")
-    axs[1].plot(log.t, g_yaw, color="#3498db", lw=1, label="gyro yaw")
-    axs[2].plot(log.t, a_pitch, color="#e67e22", lw=0.5, alpha=0.5, label="acc pitch")
-    axs[2].plot(log.t, a_roll, color="#8e44ad", lw=0.5, alpha=0.5, label="acc roll")
-    axs[2].plot(log.t, g_pitch, color="#d35400", lw=1.5, label="gyro pitch")
-    axs[2].plot(log.t, g_roll, color="#5b2c6f", lw=1.5, label="gyro roll")
+        axs[0].plot(log.t, omega[:, i], color=colors[i], lw=0.6, label=f"korpuso {names[i]} (jutiklio {axis_names[i]})")
+    axs[1].plot(log.t, g_yaw, color="#3498db", lw=1, label="giroskopo posūkis")
+    axs[2].plot(log.t, a_pitch, color="#e67e22", lw=0.5, alpha=0.5, label="akselerometro polinkis")
+    axs[2].plot(log.t, a_roll, color="#8e44ad", lw=0.5, alpha=0.5, label="akselerometro posvyris")
+    axs[2].plot(log.t, g_pitch, color="#d35400", lw=1.5, label="giroskopo polinkis")
+    axs[2].plot(log.t, g_roll, color="#5b2c6f", lw=1.5, label="giroskopo posvyris")
     axs[3].plot(log.t, log.temp, color="black", lw=0.8)
-    axs[0].set_ylabel("rate [°/s]")
-    axs[1].set_ylabel("yaw [°]")
-    axs[2].set_ylabel("pitch / roll [°]")
-    axs[3].set_ylabel("temp [°C]")
-    axs[3].set_xlabel("time [s]")
+    axs[0].set_ylabel("kampinis greitis [°/s]")
+    axs[1].set_ylabel("posūkis [°]")
+    axs[2].set_ylabel("polinkis / posvyris [°]")
+    axs[3].set_ylabel("temperatūra [°C]")
+    axs[3].set_xlabel("laikas [s]")
     for ax in axs:
         for s, e in segs:
             ax.axvspan(log.t[s], log.t[e - 1], color="gray", alpha=0.15, lw=0)
@@ -451,24 +447,24 @@ def cmd_analyze(args):
                         rotation=90, va="top", ha="right")
     for ax in axs[:3]:
         ax.legend(loc="upper left", fontsize=8)
-    fig.suptitle(f"{args.log}  (gray = still segments, dashed = marks)")
+    fig.suptitle(f"{args.log}  (pilka = nejuda, brūkšninės linijos = žymės)")
     fig.tight_layout()
 
     # Slide figure: the same tilt seen by both sensors. Accel is exact when still but swings
     # during motion (it also feels linear acceleration); gyro is smooth but drifts.
     with plt.rc_context({"font.size": 13, "axes.spines.top": False, "axes.spines.right": False}):
         fig2, axs2 = plt.subplots(2, 1, sharex=True, figsize=(13, 7))
-        for ax, name, gy, ac in ((axs2[0], "pitch", g_pitch, a_pitch), (axs2[1], "roll", g_roll, a_roll)):
+        for ax, name, gy, ac in ((axs2[0], "polinkis", g_pitch, a_pitch), (axs2[1], "posvyris", g_roll, a_roll)):
             for s, e in segs:
                 ax.axvspan(log.t[s], log.t[e - 1], color="#e4e3df", lw=0, zorder=0)
-            ax.plot(log.t, ac, color="#eb6834", lw=0.8, label="from accelerometer")
-            ax.plot(log.t, gy, color="#2a78d6", lw=2, label="from gyro (integrated)")
+            ax.plot(log.t, ac, color="#eb6834", lw=0.8, label="iš akselerometro")
+            ax.plot(log.t, gy, color="#2a78d6", lw=2, label="iš giroskopo (integruota)")
             ax.set_ylabel(f"{name} [°]")
             ax.grid(True, axis="y", ls=":", alpha=0.6)
         axs2[0].legend(loc="upper left", ncols=2, frameon=False)
-        axs2[1].set_xlabel("time [s]")
-        axs2[0].set_title("pitch and roll: gyro vs accelerometer (shaded = still)"
-                          + ("" if log.calib else ", accel NOT calibrated"))
+        axs2[1].set_xlabel("laikas [s]")
+        axs2[0].set_title("polinkis ir posvyris: giroskopas ir akselerometras (pilka = nejuda)"
+                          + ("" if log.calib else ", akselerometras NEKALIBRUOTAS"))
         fig2.tight_layout()
 
     if args.save:
@@ -531,12 +527,12 @@ def cmd_stationary(args):
     names, colors = "XYZ", ["#e74c3c", "#2ecc71", "#3498db"]
     fig1, ax = plt.subplots(figsize=(8, 6))
     for i in range(3):
-        ax.loglog(tau, adev[:, i] * 3600, color=colors[i], marker=".", label=f"gyro {names[i]}")
+        ax.loglog(tau, adev[:, i] * 3600, color=colors[i], marker=".", label=f"giroskopas {names[i]}")
     ax.set_xlabel("τ [s]")
-    ax.set_ylabel("Allan deviation [°/h]")
+    ax.set_ylabel("Alano nuokrypis [°/h]")
     ax.grid(True, which="both", ls=":", alpha=0.5)
     ax.legend()
-    ax.set_title(f"Allan deviation: {args.log}")
+    ax.set_title(f"Alano nuokrypis: {args.log}")
     fig1.tight_layout()
 
     fig2, axs = plt.subplots(2, 2, figsize=(14, 8))
@@ -545,13 +541,13 @@ def cmd_stationary(args):
         axs[1, 0].plot(t, drift[:, i], color=colors[i], label=f"{names[i]}")
         axs[0, 1].plot(temp_s[sl], bias_t[sl, i] - bias_t[sl, i].mean(), color=colors[i], lw=0.8, label=f"{names[i]}")
     axs[1, 1].plot(t, temp, color="black", lw=0.5)
-    axs[0, 0].set_title(f"gyro bias, {args.window:g} s moving mean, minus its average [°/s]")
-    axs[0, 1].set_title("gyro bias vs temperature [°/s]")
-    axs[0, 1].set_xlabel("temp [°C]")
-    axs[1, 0].set_title(f"integrated angle drift, bias from first {args.bias_seconds:g} s [°]")
-    axs[1, 1].set_title("die temperature [°C]")
+    axs[0, 0].set_title(f"giroskopo poslinkis, {args.window:g} s slenkantis vidurkis, atėmus jo vidurkį [°/s]")
+    axs[0, 1].set_title("giroskopo poslinkis pagal temperatūrą [°/s]")
+    axs[0, 1].set_xlabel("temperatūra [°C]")
+    axs[1, 0].set_title(f"integruoto kampo dreifas, poslinkis iš pirmų {args.bias_seconds:g} s [°]")
+    axs[1, 1].set_title("lusto temperatūra [°C]")
     for ax in (axs[0, 0], axs[1, 0], axs[1, 1]):
-        ax.set_xlabel("time [s]")
+        ax.set_xlabel("laikas [s]")
     for ax in axs.flat:
         ax.grid(True, ls=":", alpha=0.5)
     for ax in (axs[0, 0], axs[0, 1], axs[1, 0]):
@@ -727,37 +723,37 @@ def cmd_calib6(args):
     import matplotlib.pyplot as plt
 
     plt.rcParams.update({"font.size": 13, "axes.spines.top": False, "axes.spines.right": False})
-    labels = [h["face"] or "chk" for h in holds]
+    labels = [h["face"] or "tikr." for h in holds]
 
     fig1, ax = plt.subplots(figsize=(13, 5))
     for i, n in enumerate("XYZ"):
-        ax.plot(log.t, log.acc[:, i], color=CALIB_COLORS["axes"][i], lw=1.2, label=f"accel {n}")
+        ax.plot(log.t, log.acc[:, i], color=CALIB_COLORS["axes"][i], lw=1.2, label=f"akselerometras {n}")
     for h, lab in zip(holds, labels):
         ax.axvspan(h["t0"], h["t1"], color="#e4e3df", lw=0, zorder=0)
         ax.annotate(lab, ((h["t0"] + h["t1"]) / 2, 1.0), xycoords=("data", "axes fraction"),
                     ha="center", va="bottom", fontsize=12, color="#52514e")
     ax.axhline(0, color="#52514e", lw=0.8)
-    ax.set_xlabel("time [s]")
-    ax.set_ylabel("acceleration [g]")
+    ax.set_xlabel("laikas [s]")
+    ax.set_ylabel("pagreitis [g]")
     ax.grid(True, axis="y", ls=":", alpha=0.6)
     ax.legend(loc="lower right", ncols=3, frameon=False)
-    ax.set_title("6-position calibration run (shaded = detected holds)", pad=24)
+    ax.set_title("6 padėčių kalibravimas (pilka = rastos nejudamos padėtys)", pad=24)
     fig1.tight_layout()
 
     fig2, axs = plt.subplots(1, 3, figsize=(16, 5.5), gridspec_kw={"width_ratios": [2.2, 1, 1]})
     x = np.arange(len(holds))
-    axs[0].bar(x - 0.2, raw_err, 0.4, color=CALIB_COLORS["raw"], label="raw")
-    axs[0].bar(x + 0.2, sph_err, 0.4, color=CALIB_COLORS["cal"], label="calibrated")
+    axs[0].bar(x - 0.2, raw_err, 0.4, color=CALIB_COLORS["raw"], label="neapdorota")
+    axs[0].bar(x + 0.2, sph_err, 0.4, color=CALIB_COLORS["cal"], label="kalibruota")
     axs[0].axhline(0, color="#52514e", lw=0.8)
     axs[0].set_xticks(x, labels)
     axs[0].set_ylabel("|a| − 1 g  [mg]")
-    axs[0].set_title(f"gravity length error per hold\nRMS raw {rms(raw_err):.0f} mg → calibrated "
+    axs[0].set_title(f"gravitacijos vektoriaus ilgio paklaida kiekvienoje padėtyje\nRMS neapdorota {rms(raw_err):.0f} mg → kalibruota "
                      f"{rms(sph_err):.1f} mg")
     axs[0].legend(frameon=False)
     axs[1].bar(list("XYZ"), sb * 1000, 0.6, color=CALIB_COLORS["axes"])
-    axs[1].set_title("offset [mg]")
+    axs[1].set_title("poslinkis [mg]")
     axs[2].bar(list("XYZ"), (ss - 1) * 100, 0.6, color=CALIB_COLORS["axes"])
-    axs[2].set_title("scale error [%]")
+    axs[2].set_title("mastelio paklaida [%]")
     for ax in axs:
         ax.grid(True, axis="y", ls=":", alpha=0.6)
         ax.axhline(0, color="#52514e", lw=0.8)
@@ -800,7 +796,7 @@ def main():
     common(a)
     calib_opts(a)
     a.add_argument("--bias-seconds", type=float, default=5,
-                   help="gyro bias from the first N s of the log (0 = use boot bias)")
+                   help="gyro bias from the first N s of the log (must be still then)")
     a.add_argument("--still-thresh", type=float, default=1.0, help="°/s, below this counts as still")
     a.add_argument("--min-still", type=float, default=1.0, help="s, shortest still segment kept")
     a.add_argument("--trim", type=float, default=0.3, help="s cut from both ends of each still segment")

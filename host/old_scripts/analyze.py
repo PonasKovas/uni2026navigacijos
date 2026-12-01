@@ -13,7 +13,7 @@ import json
 
 import numpy as np
 
-import navlink
+from lib import navlink
 
 
 # ============================================================ info
@@ -52,12 +52,12 @@ def cmd_tof(args):
     if not pkts:
         print("no packets")
         return
-    z = np.stack([p.zones for p in pkts])  # (frames, 64, 4)
+    z = np.stack([p.zones for p in pkts])  # (frames, 64, N_TARGETS)
     valid = z >= 0
     print(f"{len(z)} frames\n")
 
     print("channel  valid%   ch valid but previous ch invalid   distance mm (median, min..max)")
-    for ch in range(4):
+    for ch in range(navlink.N_TARGETS):
         v = valid[:, :, ch]
         orphan = (v & ~valid[:, :, ch - 1]).sum() if ch > 0 else 0
         d = z[:, :, ch][v]
@@ -69,7 +69,7 @@ def cmd_tof(args):
     # while the sensor moves is a sign of stale data.
     print(f"\nstuck: a zone holding the exact same valid value for >= {args.stuck} frames in a row")
     print("channel  zones with a stuck run   longest run (frames)   frames inside stuck runs")
-    for ch in range(4):
+    for ch in range(navlink.N_TARGETS):
         zones_hit = longest = inside = 0
         for zone in range(64):
             col = z[:, zone, ch]
@@ -84,7 +84,7 @@ def cmd_tof(args):
 
     if args.zone is not None:
         print(f"\nzone {args.zone} (row {args.zone // 8}, col {args.zone % 8}), every frame:")
-        print("frame  host_t   ch0    ch1    ch2    ch3")
+        print("frame  host_t  " + "  ".join(f" ch{ch}  " for ch in range(navlink.N_TARGETS)))
         for i, p in enumerate(pkts):
             print(f"{i:5d} {p.host_t:7.2f}  " + "  ".join(f"{v:5d}" for v in p.zones[args.zone]))
 

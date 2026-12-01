@@ -1,0 +1,72 @@
+{
+  "type": "accelerometer 6-position calibration",
+  "created": "2026-12-01T19:08:34",
+  "model": "a = inverse @ (raw - offset), raw = raw_lsb / accel_lsb_per_g, all in g",
+  "accel_lsb_per_g": 16384,
+  "temp_c": 25.33,
+  "offset": [-0.004607, -0.044218, 0.060901],
+  "inverse": [
+    [1.01473, -0.097185, 0.064955],
+    [0.080861, 1.011391, -0.004475],
+    [0.059574, -0.026247, 0.980928]
+  ],
+  "matrix": [
+    [0.981891, 0.092674, -0.064596],
+    [-0.078776, 0.981419, 0.009694],
+    [-0.061741, 0.020632, 1.023625]
+  ],
+  "quality": {
+    "scale": [0.98698, 0.986, 1.02571],
+    "non_orthogonality_deg": {
+      "XY": 0.731,
+      "XZ": 7.229,
+      "YZ": 1.396
+    },
+    "midpoint_spread_mg": 214.92,
+    "max_norm_error_mg": 100.03
+  },
+  "sides": {
+    "+X": {
+      "samples": 800,
+      "raw_mean_g": [1.05309, -0.17835, 0.12914],
+      "raw_std_mg": [3.0, 18.29, 23.78],
+      "calibrated_norm_g": 1.10003,
+      "temp_c": 25.26
+    },
+    "-X": {
+      "samples": 800,
+      "raw_mean_g": [-0.9107, -0.0208, 0.25262],
+      "raw_std_mg": [1.74, 1.77, 2.29],
+      "calibrated_norm_g": 0.92039,
+      "temp_c": 25.51
+    },
+    "+Y": {
+      "samples": 800,
+      "raw_mean_g": [-0.05105, 0.97571, 0.00652],
+      "raw_std_mg": [1.59, 1.37, 3.03],
+      "calibrated_norm_g": 1.04219,
+      "temp_c": 25.41
+    },
+    "-Y": {
+      "samples": 800,
+      "raw_mean_g": [-0.2364, -0.98713, -0.03475],
+      "raw_std_mg": [1.67, 1.37, 2.21],
+      "calibrated_norm_g": 0.98692,
+      "temp_c": 25.4
+    },
+    "+Z": {
+      "samples": 800,
+      "raw_mean_g": [-0.00588, -0.01768, 1.02956],
+      "raw_std_mg": [13.31, 1.7, 2.21],
+      "calibrated_norm_g": 0.95151,
+      "temp_c": 25.05
+    },
+    "-Z": {
+      "samples": 800,
+      "raw_mean_g": [0.12331, -0.03706, -1.01769],
+      "raw_std_mg": [1.84, 1.45, 2.28],
+      "calibrated_norm_g": 1.05248,
+      "temp_c": 25.37
+    }
+  }
+}

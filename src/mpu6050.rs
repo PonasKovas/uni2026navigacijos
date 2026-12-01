@@ -17,6 +17,8 @@ use embassy_sync::blocking_mutex::{Mutex, raw::CriticalSectionRawMutex};
 use embassy_time::{Duration, Instant, Timer, with_timeout};
 use zerocopy::{Immutable, IntoBytes, KnownLayout};
 
+use crate::log_limit::LogLimit;
+
 // ---------------------------------------------------------------- device constants
 const ADDR: u8 = 0x68; // 7-bit address (AD0 low). embassy wants the 7-bit form, no R/W bit.
 const WHO_AM_I_VALUE: u8 = 0x68;
@@ -55,6 +57,8 @@ const _: () = assert!(GYRO_FS_SEL <= 3 && ACCEL_AFS_SEL <= 3);
 
 pub const SAMPLE_RATE_HZ: u16 = 1000 / (SMPLRT_DIV as u16 + 1);
 pub const ACCEL_LSB_PER_G: u16 = 16384 >> ACCEL_AFS_SEL;
+/// What a stored accelerometer calibration is valid for (another range: other gains).
+pub const ACCEL_SETTINGS: u32 = ACCEL_AFS_SEL as u32;
 /// LSB per dps, times 10 (65.5 LSB/dps -> 655)
 pub const GYRO_LSB_PER_DPS_X10: u16 = match GYRO_FS_SEL {
     0 => 1310,
@@ -69,7 +73,7 @@ const FIFO_SIZE: usize = 1024;
 const FIFO_INTACT_MAX: usize = FIFO_SIZE / FRAME_BYTES * FRAME_BYTES; // 1022; above this we can't trust alignment
 const READ_FRAMES: usize = 16; // frames per I2C burst
 
-const RING_LEN: usize = 256; // ~1.28 s of samples if the host stalls
+const RING_LEN: usize = 128; // ~0.64 s of samples if the host stalls (RAM is tight: 20 KB)
 pub const MAX_BATCH: usize = 64;
 
 // Frame alignment check. The temp word sits mid-frame, so a misaligned stream puts accel/gyro
@@ -80,13 +84,9 @@ const TEMP_MAX_STEP_RAW: i32 = 200; // ~0.6 °C between consecutive samples
 
 const INT_CHECK_TIMEOUT: Duration = Duration::from_millis(100); // INT fires every 5 ms at 200 Hz
 const WAKE_TIMEOUT: Duration = Duration::from_millis(20); // INT silent for this long = something is wrong
-
-// boot-time gyro bias measurement (device must be still)
-const CAL_SAMPLES: usize = SAMPLE_RATE_HZ as usize; // 1 s
-const CAL_SKIP: usize = 20;
-const CAL_ATTEMPTS: usize = 3;
-const CAL_MAX_POLLS: usize = 100;
-const CAL_MAX_RANGE_DPS_X10: i32 = 15; // peak-to-peak 1.5 dps allowed while "still"
+// The first samples after the reset carry an unsettled temperature (tested: 26.0 then 24.5 degC in
+// consecutive samples), which the alignment check takes for a slipped frame. Throw them away.
+const SETTLE: Duration = Duration::from_millis(200);
 
 // ---------------------------------------------------------------- public types
 #[derive(Clone, Copy, IntoBytes, Immutable, KnownLayout)]
@@ -105,7 +105,7 @@ impl Sample {
     };
 }
 
-#[derive(defmt::Format)]
+#[derive(defmt::Format, Debug)]
 pub enum InitError {
     I2c(i2c::Error),
     WrongDevice(u8),
@@ -139,9 +139,6 @@ pub struct Batch {
     pub misaligned: u16,
     /// cumulative I2C errors
     pub errors: u16,
-    /// gyro bias measured at boot, raw LSB (zeros if `calib_ok` is false)
-    pub gyro_bias: [i16; 3],
-    pub calib_ok: bool,
 }
 
 // ---------------------------------------------------------------- shared ring
@@ -172,8 +169,6 @@ struct Shared {
     resets: u16,
     misaligned: u16,
     errors: u16,
-    gyro_bias: [i16; 3],
-    calib_ok: bool,
 }
 
 impl Shared {
@@ -189,8 +184,6 @@ impl Shared {
             resets: 0,
             misaligned: 0,
             errors: 0,
-            gyro_bias: [0; 3],
-            calib_ok: false,
         }
     }
 
@@ -271,8 +264,6 @@ pub fn take_batch(out: &mut [Sample]) -> Batch {
             resets: s.resets,
             misaligned: s.misaligned,
             errors: s.errors,
-            gyro_bias: s.gyro_bias,
-            calib_ok: s.calib_ok,
         }
     })
 }
@@ -283,6 +274,7 @@ pub struct Mpu6050 {
     int: ExtiInput<'static, Async>,
     /// temp of the last accepted frame, None right after a FIFO reset
     last_temp: Option<i16>,
+    log: LogLimit,
 }
 
 enum Drain {
@@ -309,6 +301,7 @@ impl Mpu6050 {
             i2c,
             int,
             last_temp: None,
+            log: LogLimit::new(),
         };
 
         Timer::after_millis(100).await; // power-up time before register access
@@ -343,33 +336,12 @@ impl Mpu6050 {
             .await
             .map_err(|_| InitError::IntDead)?;
 
-        let mut bias = [0i16; 3];
-        let mut ok = false;
-        for attempt in 0..CAL_ATTEMPTS {
-            match this.measure_gyro_bias().await? {
-                Some(b) => {
-                    bias = b;
-                    ok = true;
-                    break;
-                }
-                None => warn!(
-                    "MPU6050 gyro calibration: not still, attempt {}/{}",
-                    attempt + 1,
-                    CAL_ATTEMPTS
-                ),
-            }
-        }
+        Timer::after(SETTLE).await;
+        this.reset_fifo().await?;
 
-        SHARED.lock(|c| {
-            let mut s = c.borrow_mut();
-            s.gyro_bias = bias;
-            s.calib_ok = ok;
-        });
-
-        info!(
-            "MPU6050 ready: {} Hz, gyro bias {} LSB, calib_ok={}",
-            SAMPLE_RATE_HZ, bias, ok
-        );
+        // No gyro bias measurement here: the host finds it from still moments in the data, which
+        // beats a boot-time one (needs the board still at power-on, often invalid).
+        info!("MPU6050 ready: {} Hz", SAMPLE_RATE_HZ);
 
         Ok(this)
     }
@@ -432,8 +404,6 @@ impl Mpu6050 {
         let total = count / FRAME_BYTES;
         let mut frames = total;
         let mut buf = [0u8; READ_FRAMES * FRAME_BYTES];
-        // last frame of the previous burst, for the misalignment dump
-        let mut prev = [0u8; FRAME_BYTES];
         while frames > 0 {
             let n = frames.min(READ_FRAMES);
             let chunk = &mut buf[..n * FRAME_BYTES];
@@ -445,85 +415,27 @@ impl Mpu6050 {
             // never spans two I2C transfers, so earlier bursts are fine.
             let mut bad = None;
             for (i, f) in chunk.chunks_exact(FRAME_BYTES).enumerate() {
-                let last_temp = self.last_temp;
                 if !self.frame_aligned(&parse_frame(f)) {
-                    bad = Some((i, last_temp));
+                    bad = Some(i);
                     break;
                 }
             }
-            let good = bad.map_or(n, |(i, _)| i.saturating_sub(1));
+            let good = bad.map_or(n, |i| i.saturating_sub(1));
             for f in chunk.chunks_exact(FRAME_BYTES).take(good) {
                 sink(parse_frame(f));
             }
 
-            if let Some((i, last_temp)) = bad {
-                // Raw dump to tell a real byte slip (good frames shifted by 1-2 bytes) from a
-                // read that went bad mid-transfer (constant bytes) or a single corrupt temp word.
-                warn!(
-                    "MPU6050 FIFO frame misaligned, FIFO reset: frame {}/{} of burst ({} dropped), frame {}/{} of drain, count {}/{}, temp {} last {}\n  prev  {=[u8]:02x}\n  burst {=[u8]:02x}",
-                    i,
-                    n,
-                    n - good,
-                    total - frames + i,
-                    total,
-                    a,
-                    b,
-                    parse_frame(&chunk[i * FRAME_BYTES..]).temp,
-                    last_temp,
-                    prev,
-                    chunk,
-                );
+            if bad.is_some() {
+                if self.log.ready() {
+                    warn!("MPU6050 FIFO byte slip, {} frames dropped, FIFO reset", n - good);
+                }
                 self.reset_fifo().await?;
                 return Ok(Drain::Misaligned);
             }
-            prev.copy_from_slice(&chunk[(n - 1) * FRAME_BYTES..]);
             frames -= n;
         }
 
         Ok(Drain::Drained)
-    }
-
-    async fn measure_gyro_bias(&mut self) -> Result<Option<[i16; 3]>, i2c::Error> {
-        let mut skip = CAL_SKIP;
-        let mut n: usize = 0;
-        let mut sum = [0i32; 3];
-        let mut min = [i16::MAX; 3];
-        let mut max = [i16::MIN; 3];
-        let mut polls = 0;
-
-        self.reset_fifo().await?;
-        while n < CAL_SAMPLES {
-            polls += 1;
-            if polls > CAL_MAX_POLLS {
-                return Ok(None);
-            }
-            Timer::after_millis(20).await;
-            self.drain(|s| {
-                if skip > 0 {
-                    skip -= 1;
-                    return;
-                }
-                if n >= CAL_SAMPLES {
-                    return;
-                }
-                for i in 0..3 {
-                    let g = s.gyro[i];
-                    sum[i] += g as i32;
-                    min[i] = min[i].min(g);
-                    max[i] = max[i].max(g);
-                }
-                n += 1;
-            })
-            .await?;
-        }
-
-        let limit = CAL_MAX_RANGE_DPS_X10 * GYRO_LSB_PER_DPS_X10 as i32 / 100;
-        let still = (0..3).all(|i| (max[i] as i32 - min[i] as i32) <= limit);
-        if !still {
-            return Ok(None);
-        }
-        let mean = |i: usize| (sum[i] / n as i32) as i16;
-        Ok(Some([mean(0), mean(1), mean(2)]))
     }
 
     pub async fn run(&mut self) -> ! {
@@ -531,6 +443,7 @@ impl Mpu6050 {
             if with_timeout(WAKE_TIMEOUT, self.int.wait_for_rising_edge())
                 .await
                 .is_err()
+                && self.log.ready()
             {
                 warn!(
                     "MPU6050 INT timeout: no data-ready edge for {} ms",
@@ -552,7 +465,9 @@ impl Mpu6050 {
                         s.resets = s.resets.wrapping_add(1);
                         s.pending_gap = true;
                     });
-                    warn!("MPU6050 FIFO overflow, FIFO reset");
+                    if self.log.ready() {
+                        warn!("MPU6050 FIFO overflow, FIFO reset");
+                    }
                 }
                 Ok(Drain::Misaligned) => {
                     SHARED.lock(|c| {
@@ -560,7 +475,6 @@ impl Mpu6050 {
                         s.misaligned = s.misaligned.wrapping_add(1);
                         s.pending_gap = true;
                     });
-                    // details already logged by drain()
                 }
                 Err(e) => {
                     SHARED.lock(|c| {
@@ -568,10 +482,14 @@ impl Mpu6050 {
                         s.errors = s.errors.wrapping_add(1);
                         s.pending_gap = true;
                     });
-                    warn!("MPU6050 I2C error: {}", e);
+                    if self.log.ready() {
+                        warn!("MPU6050 I2C error: {}", e);
+                    }
                     Timer::after_millis(5).await;
                     if let Err(e) = self.reset_fifo().await {
-                        warn!("MPU6050 FIFO reset failed: {}", e);
+                        if self.log.ready() {
+                            warn!("MPU6050 FIFO reset failed: {}", e);
+                        }
                         Timer::after_millis(50).await;
                     }
                 }

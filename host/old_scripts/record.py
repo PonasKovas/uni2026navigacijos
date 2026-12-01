@@ -4,7 +4,7 @@
     python record.py walk1.navrec -d 60    # stop by itself after 60 s
 
 Every CRC-checked packet is saved byte for byte (header, ToF zones, IMU batch, CRC) with the host
-receive time. File format: see navlink.py.
+receive time. File format: see lib/navlink.py.
 """
 
 import argparse
@@ -16,7 +16,7 @@ import sys
 import threading
 import time
 
-import navlink
+from lib import navlink
 
 STATUS_PERIOD_S = 0.5
 

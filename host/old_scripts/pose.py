@@ -25,7 +25,7 @@ How the orientation is found:
 Output, one row per ToF frame (comment lines start with '#'):
     frame, vl53_seq, t_s, still, gap, qw, qx, qy, qz, tof_x_m, tof_y_m, tof_z_m, yaw_deg, pitch_deg, roll_deg
   q (w, x, y, z) rotates body vectors into the world: v_world = q * v_body * q^-1.
-  Body frame = IMU axes: +X is where the ToF looks, +Z is "up" of the ToF grid as main.py
+  Body frame = IMU axes: +X is where the ToF looks, +Z is "up" of the ToF grid as show_raw_data.py
   shows it (row 0 of the 8x8 grid is toward +Z).
   World frame: +Z up (gravity), +X = horizontal direction the ToF faced at the first frame,
   origin = pivot. tof_* = q * offset, the ToF position in metres.
@@ -43,7 +43,7 @@ from types import SimpleNamespace
 
 import numpy as np
 
-import navlink
+from lib import navlink
 from imu_experiment import moving_mean, quat_to_euler
 
 # The gyro reads 0.2441% too much rotation on Z: 360° pan tests (360.1.csv) integrated with the
@@ -469,20 +469,20 @@ def main():
             ax.axvspan(rec.t[s], rec.t[e - 1], color="#1baf7a", alpha=0.15, lw=0)
         ax.grid(True, ls=":", alpha=0.5)
     axs[0].plot(tf, yaw, color="#2a78d6")
-    axs[0].set_ylabel("yaw [°]")
-    axs[0].set_title(f"{args.recording}: pose per ToF frame (green = still moments)")
-    axs[1].plot(rec.t, acc_pitch, color="#a3a29c", lw=0.6, label="accel only")
-    axs[1].plot(rec.t, s_pitch, color="#eb6834", label="filter")
-    axs[1].set_ylabel("pitch [°]")
+    axs[0].set_ylabel("posūkis [°]")
+    axs[0].set_title(f"{args.recording}: orientacija kiekvienam ToF kadrui (žalia = nejuda)")
+    axs[1].plot(rec.t, acc_pitch, color="#a3a29c", lw=0.6, label="tik akselerometras")
+    axs[1].plot(rec.t, s_pitch, color="#eb6834", label="filtras")
+    axs[1].set_ylabel("polinkis [°]")
     axs[1].legend(loc="upper right")
-    axs[2].plot(rec.t, acc_roll, color="#a3a29c", lw=0.6, label="accel only")
-    axs[2].plot(rec.t, s_roll, color="#eb6834", label="filter")
+    axs[2].plot(rec.t, acc_roll, color="#a3a29c", lw=0.6, label="tik akselerometras")
+    axs[2].plot(rec.t, s_roll, color="#eb6834", label="filtras")
     axs[2].set_ylim(np.median(s_roll) - 5, np.median(s_roll) + 5)
-    axs[2].set_ylabel("roll [°]")
+    axs[2].set_ylabel("posvyris [°]")
     axs[2].legend(loc="upper right")
     for k, (name, col) in enumerate(zip("XYZ", ["#2a78d6", "#eb6834", "#1baf7a"])):
-        axs[3].plot(rec.t, bias_track[:, k] - biases[0, k], color=col, label=f"{name} ({biases[0, k]:+.2f} at first still)")
-    axs[3].set_ylabel("gyro bias change [°/s]")
+        axs[3].plot(rec.t, bias_track[:, k] - biases[0, k], color=col, label=f"{name} ({biases[0, k]:+.2f} pirmą kartą nejudant)")
+    axs[3].set_ylabel("giroskopo poslinkio pokytis [°/s]")
     axs[3].set_xlabel("t [s]")
     axs[3].legend(loc="upper right")
     fig.tight_layout()

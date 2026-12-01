@@ -7,6 +7,7 @@ in
 pkgs.mkShell {
   packages = [
     pkgs.gcc-arm-embedded   # arm-none-eabi-gcc + newlib (string.h/stdlib.h for the ULD)
+    pkgs.flip-link          # linker wrapper: stack below the statics, so an overflow faults instead of corrupting
     llvm.clang
     pkgs.pkg-config
   ];

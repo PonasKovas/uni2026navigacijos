@@ -1,8 +1,11 @@
 [target.'cfg(all(target_arch = "arm", target_os = "none"))']
-runner = "probe-rs run --chip STM32L432KC"# --connect-under-reset"
+runner = "probe-rs run --chip STM32L073RZ"# --connect-under-reset"
+# 20 KB of RAM is tight: an overflowing stack must fault right away, not quietly overwrite the
+# statics (seen: no logs at all, then a HardFault the probe could not even unwind)
+linker = "flip-link"
 
 [build]
-target = "thumbv7em-none-eabihf"
+target = "thumbv6m-none-eabi"
 
 [env]
 DEFMT_LOG = "info"
