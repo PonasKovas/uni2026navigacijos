@@ -7,6 +7,8 @@ __pycache__/
 *.navrec
 *.navrec.gz
 *.ply
+*.png
+*.gif
 host/from_pc/
 host/atstumas iki sienos
 

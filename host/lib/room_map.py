@@ -61,3 +61,24 @@ def save_ply(path, points, target, comments=()):
     with open(path, "w") as f:
         f.write("\n".join(head) + "\n")
         np.savetxt(f, np.column_stack([points, target]), fmt=["%.4f", "%.4f", "%.4f", "%d"])
+
+
+def load_ply(path):
+    """(points (n, 3) m, target (n,)) back from a save_ply file."""
+    head = []
+    with open(path) as f:
+        while True:
+            line = f.readline()
+            if not line:
+                raise ValueError(f"{path}: no end_header, not a save_ply file")
+            if line.strip() == "end_header":
+                break
+            head.append(line.split())
+        props = [h[-1] for h in head if h[0] == "property"]
+        if props != ["x", "y", "z", "target"]:
+            raise ValueError(f"{path}: properties {props}, expected x y z target")
+        n = next(int(h[2]) for h in head if h[:2] == ["element", "vertex"])
+        data = np.loadtxt(f, ndmin=2)
+    if data.shape != (n, 4):
+        raise ValueError(f"{path}: {data.shape[0]} points, the header says {n}")
+    return data[:, :3], data[:, 3].astype(int)
